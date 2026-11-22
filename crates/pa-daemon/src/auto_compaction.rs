@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::agent_engine::AgentSessionEngine;
 use crate::engine::EngineEvent;
-use pa_core::session_engine::compact_session::CompactOutcome;
+use pa_core::session_engine::compact_session::{CompactOutcome, CompactSkip};
 use pa_core::session_engine::messages::{CompactionOutcomeKind, CompactionOutcomeReason};
 
 /// The outcome of one turn-boundary threshold check.
@@ -20,6 +20,8 @@ pub(crate) enum AutoCompactionRun {
     /// The check fired and a compaction ran (success, skip, or failure —
     /// the `compaction_start`/`compaction_end` pair went out either way).
     Ran,
+    /// A too-short transcript may become compactable after the next tool turn.
+    TooShort,
     /// A summary committed and the retained context replaced the old context.
     Compacted,
     /// The emit callback cancelled the run (an aborted turn): the caller
@@ -72,6 +74,55 @@ impl AgentSessionEngine {
         if !due {
             return AutoCompactionRun::NotDue;
         }
+        // A prior TooShort skip stays armed for a recheck. The check is
+        // suppressed only while the persisted context is unchanged and still
+        // below the cut budget, so unchanged history never retries; once the
+        // transcript grows past the cut, the retry runs.
+        let engine = self.session.blocking_lock().clone();
+        let Some(engine) = engine else {
+            // No built session: nothing to compact (the TS pre-turn arm on a
+            // fresh session is equally silent).
+            return AutoCompactionRun::NotDue;
+        };
+        let entries = self.runtime.block_on(engine.session.entries());
+        let context: Vec<_> = entries
+            .iter()
+            .cloned()
+            .filter_map(|entry| match entry {
+                pa_types::session::FileEntry::Message {
+                    message:
+                        message @ (pa_types::session::AgentMessage::User(_)
+                        | pa_types::session::AgentMessage::Assistant(_)
+                        | pa_types::session::AgentMessage::ToolResult(_)),
+                    ..
+                } => Some(message),
+                _ => None,
+            })
+            .collect();
+        if self
+            .threshold_too_short_context
+            .lock()
+            .expect("threshold context lock")
+            .as_ref()
+            == Some(&context)
+        {
+            return AutoCompactionRun::NotDue;
+        }
+        if self
+            .threshold_too_short_context
+            .lock()
+            .expect("threshold context lock")
+            .is_some()
+            && matches!(
+                pa_core::session_engine::compact_session::prepare_compaction(
+                    &entries,
+                    engine.session.compaction_settings().keep_recent_tokens,
+                ),
+                Err(CompactSkip::TooShort)
+            )
+        {
+            return AutoCompactionRun::NotDue;
+        }
         // TS assigns `_autoCompactionAbortController` for the run's duration: an
         // `abort_compaction` command lands in the slot and cancels the in-flight summarizer.
         // The slot is set before the start event, so an abort sent on that event lands.
@@ -97,11 +148,6 @@ impl AgentSessionEngine {
         );
         let (model, api_key) = self.resolve_request_target(model);
         // The lock covers the clone only; the summarizer call below must not ride it.
-        let engine = self.session.blocking_lock().clone();
-        let Some(engine) = engine else {
-            self.clear_auto_compaction_abort(&controller);
-            return AutoCompactionRun::NotDue;
-        };
         let outcome = {
             // The signal drops the summarizer request in flight and lands the
             // pre-commit check; a committed compaction finishes.
@@ -214,10 +260,20 @@ impl AgentSessionEngine {
                 }
             }
         }
-        if matches!(outcome, Ok(CompactOutcome::Ran(_))) {
-            AutoCompactionRun::Compacted
-        } else {
-            AutoCompactionRun::Ran
+        match outcome {
+            Ok(CompactOutcome::Ran(_)) => AutoCompactionRun::Compacted,
+            Ok(CompactOutcome::Skipped(message)) if message == CompactSkip::TooShort.user_message() => {
+                // A too-short transcript may become compactable after the
+                // next tool turn: arm the recheck keyed to this context (a
+                // skip commits nothing, so the pre-check snapshot still
+                // describes it).
+                *self
+                    .threshold_too_short_context
+                    .lock()
+                    .expect("threshold context lock") = Some(context);
+                AutoCompactionRun::TooShort
+            }
+            Ok(CompactOutcome::Skipped(_)) | Err(_) => AutoCompactionRun::Ran,
         }
     }
 }
