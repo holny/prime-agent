@@ -1,6 +1,7 @@
 //! The refine planner: proposal parsing, edit validation, application, and rollback.
 
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 
 use super::{
     AppliedRefinementEdit, HarnessEntry, HarnessRefinementEvent, HarnessScope, HarnessState,
@@ -86,7 +87,47 @@ fn parse_json_candidate(candidate: &str) -> Result<serde_json::Value, String> {
             if is_incomplete_json(candidate) {
                 Err(TRUNCATED_JSON_ERROR.to_string())
             } else {
-                Err(format!("the model did not return valid JSON: {error}"))
+                // A complete candidate that still fails strict JSON may only
+                // carry raw control characters inside string literals (a raw
+                // newline inside a summary is common). Escape exactly those
+                // and retry once; any other rejection keeps the original
+                // error, and an already-escaping-free candidate is not retried.
+                let mut escaped = String::with_capacity(candidate.len());
+                let mut in_string = false;
+                let mut escaped_char = false;
+                for char in candidate.chars() {
+                    if escaped_char {
+                        escaped.push(char);
+                        escaped_char = false;
+                        continue;
+                    }
+                    if in_string {
+                        match char {
+                            '\\' => {
+                                escaped.push(char);
+                                escaped_char = true;
+                            }
+                            '"' => {
+                                in_string = false;
+                                escaped.push(char);
+                            }
+                            control if (control as u32) < 0x20 => {
+                                let _ = write!(escaped, "\\u{:04X}", control as u32);
+                            }
+                            other => escaped.push(other),
+                        }
+                        continue;
+                    }
+                    if char == '"' {
+                        in_string = true;
+                    }
+                    escaped.push(char);
+                }
+                if escaped == candidate {
+                    return Err(format!("the model did not return valid JSON: {error}"));
+                }
+                serde_json::from_str::<serde_json::Value>(&escaped)
+                    .map_err(|retry| format!("the model did not return valid JSON: {retry}"))
             }
         }
     }
@@ -663,6 +704,20 @@ mod tests {
             parse_proposal("no json here").unwrap_err(),
             "Refiner did not return a JSON object"
         );
+    }
+
+    #[test]
+    fn a_control_character_inside_a_string_value_parses_after_escaping() {
+        // A raw newline inside a string value fails strict JSON, but the
+        // object is complete: the parser escapes control characters inside
+        // string literals and retries once, preserving the newline.
+        let parsed = parse_proposal("{\"summary\":\"line one\nline two\",\"edits\":[]}").unwrap();
+        assert_eq!(parsed.summary, "line one\nline two");
+        // Truncation is still diagnosed before the escape retry, and already
+        // valid JSON is untouched.
+        let error = parse_proposal("{\"summary\":\"line one\n").unwrap_err();
+        assert_eq!(error, TRUNCATED_JSON_ERROR);
+        assert_eq!(parse_proposal(r#"{"summary":"ok"}"#).unwrap().summary, "ok");
     }
 
     #[test]
