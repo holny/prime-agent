@@ -1379,6 +1379,12 @@ def get_harness_state(
             if file_path != env_file:
                 state._global_target_state_dir = Path(state_dir).expanduser().resolve()
         _state_cache[cache_key] = state
+    else:
+        # A sibling process (the host `/refine` command) may have rewritten
+        # the file since this cached instance last loaded: refresh from disk
+        # so the returned state reflects the newer contents without changing
+        # object identity. An unchanged mtime does not reload.
+        state._sync_from_disk()
     return state
 
 
