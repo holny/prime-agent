@@ -1295,6 +1295,37 @@ class HarnessStateTest(unittest.TestCase):
             self.assertEqual(reloaded.get("memory", "local_note").scope, "local")
             self.assertEqual(reloaded.get("memory", "global_note").scope, "global")
 
+    def test_get_harness_state_refreshes_a_sibling_process_write_before_returning(self) -> None:
+        previous_local = os.environ.get("RLM_HARNESS_STATE_DIR")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            os.environ["RLM_HARNESS_STATE_DIR"] = temp_dir
+            try:
+                held = get_harness_state()
+                held.create_memory("Held note", "v1", id="refreshed")
+
+                # A sibling instance (the host /refine path) rewrites the same
+                # file out-of-band while the cached state stays held.
+                sibling = HarnessState(held.file_path)
+                sibling.update_memory("refreshed", "Held note", "v2")
+                sibling.record_refinement("manual", ["refreshed the held note"])
+
+                # Reacquiring without an intervening get()/search() catches up
+                # to the newer file while keeping object identity.
+                again = get_harness_state()
+            finally:
+                if previous_local is None:
+                    os.environ.pop("RLM_HARNESS_STATE_DIR", None)
+                else:
+                    os.environ["RLM_HARNESS_STATE_DIR"] = previous_local
+
+            # Object identity is kept, and .entries/.refinements are inspected
+            # directly (get()/search() refresh on their own and would mask a
+            # stale cache): the state must have caught up to the newer file
+            # already at return time.
+            self.assertIs(again, held)
+            self.assertEqual(again.entries["memory"]["refreshed"].content, "v2")
+            self.assertEqual(len(again.refinements), 1)
+
     def test_scope_prefixed_ids_route_to_the_displayed_scope(self) -> None:
         previous_local = os.environ.get("RLM_HARNESS_STATE_DIR")
         previous_global = os.environ.get("RLM_GLOBAL_HARNESS_STATE_DIR")
