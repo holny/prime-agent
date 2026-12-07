@@ -1,0 +1,1 @@
+- Fixed legacy foreach JSON outputs dropping all but the last instance's value: every instance's value now binds in order, zero instances bind an empty list, and output-capture retries target the instances missing their declared JSON outputs.
